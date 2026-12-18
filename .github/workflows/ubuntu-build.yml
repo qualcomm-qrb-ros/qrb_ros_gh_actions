@@ -80,6 +80,7 @@ jobs:
           done
 
       - name: Check ROS dependency
+        shell: bash
         env:
           ROS_DISTRO: ${{ inputs.ros-distro }}
         run: |
@@ -87,8 +88,17 @@ jobs:
           if [ -f /etc/ros/rosdep/sources.list.d/20-default.list ];then
             echo "yaml file://${ROS_WS}/qcom-distribution.yaml" | sudo tee -a /etc/ros/rosdep/sources.list.d/20-default.list
           fi
-          sudo rosdep update
-          sudo rosdep install -y --rosdistro $ROS_DISTRO --from-paths ${ROS_SRC} --ignore-src
+          cd "${ROS_WS}"
+          # Resolve workspace packages to the Debian names bloom will generate.
+          colcon list --names-only > "${ROS_WS}/workspace-package-names.txt"
+          while IFS= read -r package_name; do
+            debian_name="ros-${ROS_DISTRO}-${package_name//_/-}"
+            printf '%s:\n  ubuntu: [%s]\n' "$package_name" "$debian_name"
+          done < "${ROS_WS}/workspace-package-names.txt" > "${ROS_WS}/workspace-dependencies.yaml"
+          echo "yaml file://${ROS_WS}/workspace-dependencies.yaml" | sudo tee /etc/ros/rosdep/sources.list.d/00-workspace.list
+          # bloom and rosdep must use the same user's cache.
+          rosdep update
+          rosdep install -y --rosdistro "$ROS_DISTRO" --from-paths "${ROS_SRC}" --ignore-src
 
       - name: Build ROS packages
         shell: bash
@@ -102,31 +112,49 @@ jobs:
           colcon build $COLCON_ARGS
 
       - name: Generate Debian packages
-        continue-on-error: true
         shell: bash
         env:
           ROS_DISTRO: ${{ inputs.ros-distro }}
         run: |
-          cd ${ROS_WS}
-          mkdir ${ROS_WS}/debian_dir
-          export OUTPUT_DIR=${ROS_WS}/debian_dir
+          cd "${ROS_WS}"
+          mkdir -p "${ROS_WS}/debian_dir"
           # shellcheck source=/dev/null
-          source /opt/ros/$ROS_DISTRO/setup.sh
+          source "/opt/ros/$ROS_DISTRO/setup.sh"
+          colcon list -t -p > "${ROS_WS}/package-paths.txt"
+          mapfile -t package_paths < "${ROS_WS}/package-paths.txt"
+          shopt -s nullglob
 
-          for pkg in $(colcon list -t | cut -f2)
-          do
-            cd ${pkg}
-
+          for package_path in "${package_paths[@]}"; do
+            cd "${ROS_WS}/$package_path"
             bloom-generate rosdebian --ros-distro "$ROS_DISTRO" -i "$(date +%s)"
-
-            # Build package using fakeroot
+            # Bloom's template ignores test failures by default. CI must surface them.
+            sed -i 's/dh_auto_test || true/dh_auto_test/g' debian/rules
             fakeroot debian/rules binary -j8
-
-            # Move build result to the output directory
-            mv ../*.deb $OUTPUT_DIR
-            mv ../*.ddeb $OUTPUT_DIR
-            ls -al $OUTPUT_DIR
+            packages=(../*.deb)
+            if [ "${#packages[@]}" -eq 0 ]; then
+              echo "No Debian packages generated for $package_path" >&2
+              exit 1
+            fi
+            # Make each package available to consumers later in topological order.
+            sudo dpkg -i "${packages[@]}"
+            mv "${packages[@]}" "${ROS_WS}/debian_dir/"
+            debug_packages=(../*.ddeb)
+            if [ "${#debug_packages[@]}" -gt 0 ]; then
+              mv "${debug_packages[@]}" "${ROS_WS}/debian_dir/"
+            fi
           done
+
+      - name: Upload build results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-build-results-${{ inputs.ros-distro }}
+          path: |
+            ros2_ws/log
+            ros2_ws/debian_dir
+            ros2_ws/src/**/test_results
+          include-hidden-files: true
+          if-no-files-found: ignore
 
       - name: Stage build artifacts for publishing
         env:
